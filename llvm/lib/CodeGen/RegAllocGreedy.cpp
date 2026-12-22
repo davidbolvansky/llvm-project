@@ -1043,7 +1043,7 @@ BlockFrequency RAGreedy::calcBlockSplitCost() {
 /// interference pattern in SplitConstraints.
 ///
 BlockFrequency RAGreedy::calcGlobalSplitCost(GlobalSplitCandidate &Cand,
-                                             const AllocationOrder &Order) {
+                                             BlockFrequency MaxCost) {
   BlockFrequency GlobalCost = BlockFrequency(0);
   const BitVector &LiveBundles = Cand.LiveBundles;
   ArrayRef<SplitAnalysis::BlockInfo> UseBlocks = SA->getUseBlocks();
@@ -1060,6 +1060,10 @@ BlockFrequency RAGreedy::calcGlobalSplitCost(GlobalSplitCandidate &Cand,
       Ins += RegOut != (BC.Exit == SpillPlacement::PrefReg);
     while (Ins--)
       GlobalCost += SpillPlacer->getBlockFrequency(BC.Number);
+    // Remaining costs are nonnegative, so this candidate cannot improve on
+    // the incumbent once it reaches the remaining budget.
+    if (GlobalCost >= MaxCost)
+      return GlobalCost;
   }
 
   for (unsigned Number : Cand.ActiveBlocks) {
@@ -1074,10 +1078,14 @@ BlockFrequency RAGreedy::calcGlobalSplitCost(GlobalSplitCandidate &Cand,
         GlobalCost += SpillPlacer->getBlockFrequency(Number);
         GlobalCost += SpillPlacer->getBlockFrequency(Number);
       }
+      if (GlobalCost >= MaxCost)
+        return GlobalCost;
       continue;
     }
     // live-in / stack-out or stack-in live-out.
     GlobalCost += SpillPlacer->getBlockFrequency(Number);
+    if (GlobalCost >= MaxCost)
+      return GlobalCost;
   }
   return GlobalCost;
 }
@@ -1267,7 +1275,6 @@ MCRegister RAGreedy::tryRegionSplit(const LiveInterval &VirtReg,
 }
 
 unsigned RAGreedy::calculateRegionSplitCostAroundReg(MCRegister PhysReg,
-                                                     AllocationOrder &Order,
                                                      BlockFrequency &BestCost,
                                                      unsigned &NumCands,
                                                      unsigned &BestCand) {
@@ -1328,7 +1335,7 @@ unsigned RAGreedy::calculateRegionSplitCostAroundReg(MCRegister PhysReg,
     return BestCand;
   }
 
-  Cost += calcGlobalSplitCost(Cand, Order);
+  Cost += calcGlobalSplitCost(Cand, BestCost - Cost);
   LLVM_DEBUG({
     dbgs() << ", total = " << printBlockFreq(*MBFI, Cost) << " with bundles";
     for (int I : Cand.LiveBundles.set_bits())
@@ -1355,8 +1362,7 @@ unsigned RAGreedy::calculateRegionSplitCost(const LiveInterval &VirtReg,
     if (IgnoreCSR && EvictAdvisor->getUnusedCalleeSavedReg(VirtReg, PhysReg))
       continue;
 
-    calculateRegionSplitCostAroundReg(PhysReg, Order, BestCost, NumCands,
-                                      BestCand);
+    calculateRegionSplitCostAroundReg(PhysReg, BestCost, NumCands, BestCand);
   }
 
   return BestCand;
@@ -1482,7 +1488,7 @@ bool RAGreedy::trySplitAroundHintReg(MCRegister Hint,
   unsigned NumCands = 0;
   unsigned BestCand = NoCand;
   SA->analyze(&VirtReg);
-  calculateRegionSplitCostAroundReg(Hint, Order, Cost, NumCands, BestCand);
+  calculateRegionSplitCostAroundReg(Hint, Cost, NumCands, BestCand);
   if (BestCand == NoCand)
     return false;
 

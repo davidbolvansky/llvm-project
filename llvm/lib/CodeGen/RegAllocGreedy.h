@@ -315,8 +315,9 @@ private:
                            BlockFrequency MaxCost);
   bool addThroughConstraints(InterferenceCache::Cursor, ArrayRef<unsigned>);
   bool growRegion(GlobalSplitCandidate &Cand);
+  /// Accumulate the remaining split cost, stopping at MaxCost.
   BlockFrequency calcGlobalSplitCost(GlobalSplitCandidate &,
-                                     const AllocationOrder &Order);
+                                     BlockFrequency MaxCost);
   bool calcCompactRegion(GlobalSplitCandidate &);
   void splitAroundRegion(LiveRangeEdit &, ArrayRef<unsigned>);
   void calcGapWeights(MCRegister, SmallVectorImpl<float> &);
@@ -336,7 +337,6 @@ private:
                             SmallVectorImpl<Register> &);
   /// Calculate cost of region splitting around the specified register.
   unsigned calculateRegionSplitCostAroundReg(MCRegister PhysReg,
-                                             AllocationOrder &Order,
                                              BlockFrequency &BestCost,
                                              unsigned &NumCands,
                                              unsigned &BestCand);
