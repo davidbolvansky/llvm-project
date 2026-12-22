@@ -157,6 +157,20 @@ private:
   using PQueue = std::priority_queue<std::pair<unsigned, unsigned>>;
   using SmallLISet = SmallSetVector<const LiveInterval *, 4>;
 
+  /// A completed region problem for the current parent interval. CFG and block
+  /// frequencies are fixed for the lifetime of the containing search.
+  struct CachedRegionSplit {
+    struct ThroughBlock {
+      unsigned Number;
+      SlotIndex First;
+      SlotIndex Last;
+    };
+    BlockFrequency StaticCost;
+    SmallVector<SpillPlacement::BlockConstraint, 8> UseConstraints;
+    SmallVector<ThroughBlock, 8> ThroughBlocks;
+  };
+  using RegionSplitCache = SmallVector<CachedRegionSplit, 4>;
+
   // We need to track all tentative recolorings so we can roll back any
   // successful and unsuccessful recoloring attempts.
   using RecoloringStack =
@@ -339,7 +353,8 @@ private:
   unsigned calculateRegionSplitCostAroundReg(MCRegister PhysReg,
                                              BlockFrequency &BestCost,
                                              unsigned &NumCands,
-                                             unsigned &BestCand);
+                                             unsigned &BestCand,
+                                             RegionSplitCache *Cache = nullptr);
   /// Calculate cost of region splitting.
   unsigned calculateRegionSplitCost(const LiveInterval &VirtReg,
                                     AllocationOrder &Order,

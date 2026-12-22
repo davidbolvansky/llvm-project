@@ -1277,7 +1277,8 @@ MCRegister RAGreedy::tryRegionSplit(const LiveInterval &VirtReg,
 unsigned RAGreedy::calculateRegionSplitCostAroundReg(MCRegister PhysReg,
                                                      BlockFrequency &BestCost,
                                                      unsigned &NumCands,
-                                                     unsigned &BestCand) {
+                                                     unsigned &BestCand,
+                                                     RegionSplitCache *Cache) {
   // Discard bad candidates before we run out of interference cache cursors.
   // This will only affect register classes with a lot of registers (>32).
   if (NumCands == IntfCache.getMaxCursors()) {
@@ -1322,6 +1323,36 @@ unsigned RAGreedy::calculateRegionSplitCostAroundReg(MCRegister PhysReg,
     });
     return BestCand;
   }
+  if (Cache) {
+    for (const CachedRegionSplit &Previous : *Cache) {
+      if (Previous.StaticCost != Cost ||
+          !llvm::equal(Previous.UseConstraints, SplitConstraints,
+                       [](const auto &A, const auto &B) {
+                         return A.Number == B.Number && A.Entry == B.Entry &&
+                                A.Exit == B.Exit &&
+                                A.ChangesValue == B.ChangesValue;
+                       }))
+        continue;
+
+      // Matching initial constraints and interference on the previously visited
+      // footprint reproduce the same region expansion. Unvisited through blocks
+      // cannot affect that expansion. Preserve the earlier representative: its
+      // cost has already been considered and BestCost can only decrease.
+      bool Same = true;
+      for (const auto &Block : Previous.ThroughBlocks) {
+        Cand.Intf.moveToBlock(Block.Number);
+        SlotIndex First = Cand.Intf.first();
+        SlotIndex Last = First.isValid() ? Cand.Intf.last() : SlotIndex();
+        if (First != Block.First || Last != Block.Last) {
+          Same = false;
+          break;
+        }
+      }
+      if (Same)
+        return BestCand;
+    }
+  }
+
   if (!growRegion(Cand)) {
     LLVM_DEBUG(dbgs() << ", cannot spill all interferences.\n");
     return BestCand;
@@ -1333,6 +1364,24 @@ unsigned RAGreedy::calculateRegionSplitCostAroundReg(MCRegister PhysReg,
   if (!Cand.LiveBundles.any()) {
     LLVM_DEBUG(dbgs() << " no bundles.\n");
     return BestCand;
+  }
+
+  // Only remember completed region solves. In particular, a growRegion()
+  // complexity cutoff must not be treated as an infeasible problem.
+  // Bound bookkeeping independently of the size of the register class.
+  if (Cache && Cache->size() < 32) {
+    CachedRegionSplit Previous;
+    Previous.StaticCost = Cost;
+    Previous.UseConstraints.append(SplitConstraints.begin(),
+                                   SplitConstraints.end());
+    Previous.ThroughBlocks.reserve(Cand.ActiveBlocks.size());
+    for (unsigned Number : Cand.ActiveBlocks) {
+      Cand.Intf.moveToBlock(Number);
+      SlotIndex First = Cand.Intf.first();
+      SlotIndex Last = First.isValid() ? Cand.Intf.last() : SlotIndex();
+      Previous.ThroughBlocks.push_back({Number, First, Last});
+    }
+    Cache->push_back(std::move(Previous));
   }
 
   Cost += calcGlobalSplitCost(Cand, BestCost - Cost);
@@ -1357,12 +1406,14 @@ unsigned RAGreedy::calculateRegionSplitCost(const LiveInterval &VirtReg,
                                             unsigned &NumCands,
                                             bool IgnoreCSR) {
   unsigned BestCand = NoCand;
+  RegionSplitCache Cache;
   for (MCRegister PhysReg : Order) {
     assert(PhysReg);
     if (IgnoreCSR && EvictAdvisor->getUnusedCalleeSavedReg(VirtReg, PhysReg))
       continue;
 
-    calculateRegionSplitCostAroundReg(PhysReg, BestCost, NumCands, BestCand);
+    calculateRegionSplitCostAroundReg(PhysReg, BestCost, NumCands, BestCand,
+                                      &Cache);
   }
 
   return BestCand;
