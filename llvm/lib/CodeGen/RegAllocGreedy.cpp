@@ -69,6 +69,7 @@
 #include "llvm/Support/BranchProbability.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/Timer.h"
 #include "llvm/Support/raw_ostream.h"
@@ -84,6 +85,16 @@ using namespace llvm;
 STATISTIC(NumGlobalSplits, "Number of split global live ranges");
 STATISTIC(NumLocalSplits,  "Number of split local live ranges");
 STATISTIC(NumEvicted,      "Number of interferences evicted");
+STATISTIC(NumRegionSplitCacheVerified,
+          "Number of region split cache hits verified by recomputation");
+STATISTIC(
+    NumRegionSplitCacheSemanticVerified,
+    "Number of verified region split cache hits with different endpoints");
+
+static cl::opt<bool> VerifyRegionSplitCache(
+    "verify-region-split-cache", cl::Hidden, cl::init(false),
+    cl::desc(
+        "Recompute region split cache hits and verify their region and cost"));
 
 static cl::opt<SplitEditor::ComplementSpillMode> SplitSpillMode(
     "split-spill-mode", cl::Hidden,
@@ -1324,6 +1335,12 @@ unsigned RAGreedy::calculateRegionSplitCostAroundReg(MCRegister PhysReg,
     });
     return BestCand;
   }
+  const CachedRegionSplit *VerifyMatch = nullptr;
+  auto VerificationFailed = [&](StringRef Reason) {
+    report_fatal_error(Twine("Region split cache verification failed in ") +
+                           MF->getName() + ": " + Reason,
+                       false);
+  };
   if (Cache) {
     for (const CachedRegionSplit &Previous : *Cache) {
       if (Previous.StaticCost != Cost ||
@@ -1379,8 +1396,12 @@ unsigned RAGreedy::calculateRegionSplitCostAroundReg(MCRegister PhysReg,
           }
         }
       }
-      if (Same)
-        return BestCand;
+      if (Same) {
+        if (!VerifyRegionSplitCache)
+          return BestCand;
+        VerifyMatch = &Previous;
+        break;
+      }
     }
   }
 
@@ -1389,11 +1410,15 @@ unsigned RAGreedy::calculateRegionSplitCostAroundReg(MCRegister PhysReg,
   SpillPlacer->prepare(Cand.LiveBundles);
   SpillPlacer->addConstraints(SplitConstraints);
   if (!SpillPlacer->scanActiveBundles()) {
+    if (VerifyMatch)
+      VerificationFailed("recomputed candidate has no positive bundles");
     LLVM_DEBUG(dbgs() << ", no positive bundles.\n");
     return BestCand;
   }
 
   if (!growRegion(Cand)) {
+    if (VerifyMatch)
+      VerificationFailed("recomputed region growth did not complete");
     LLVM_DEBUG(dbgs() << ", cannot spill all interferences.\n");
     return BestCand;
   }
@@ -1402,7 +1427,40 @@ unsigned RAGreedy::calculateRegionSplitCostAroundReg(MCRegister PhysReg,
 
   // No live bundles, defer to splitSingleBlocks().
   if (!Cand.LiveBundles.any()) {
+    if (VerifyMatch)
+      VerificationFailed("recomputed region is empty");
     LLVM_DEBUG(dbgs() << " no bundles.\n");
+    return BestCand;
+  }
+
+  if (VerifyMatch) {
+    if (!VerifyMatch->Validation)
+      VerificationFailed("missing reference result");
+    const auto &Reference = *VerifyMatch->Validation;
+    if (Cand.LiveBundles != Reference.LiveBundles)
+      VerificationFailed("live bundles differ");
+    if (!llvm::equal(Cand.ActiveBlocks, Reference.ActiveBlocks))
+      VerificationFailed("visited through blocks differ");
+    // The incumbent can have changed since the reference was solved. Compare
+    // full costs, not the partial sums produced by incumbent-based cutoffs.
+    BlockFrequency TotalCost =
+        Cost + calcGlobalSplitCost(Cand, BlockFrequency::max());
+    if (TotalCost != Reference.TotalCost)
+      VerificationFailed("full split costs differ");
+    if (TotalCost < BestCost)
+      VerificationFailed("cached candidate would improve the incumbent");
+    ++NumRegionSplitCacheVerified;
+    for (const auto &Block : VerifyMatch->ThroughBlocks) {
+      Cand.Intf.moveToBlock(Block.Number);
+      SlotIndex First = Cand.Intf.first();
+      SlotIndex Last = First.isValid() ? Cand.Intf.last() : SlotIndex();
+      if (First != Block.First || Last != Block.Last) {
+        ++NumRegionSplitCacheSemanticVerified;
+        break;
+      }
+    }
+    // Preserve the normal cache-hit behavior: retain the earlier candidate
+    // without adding the recomputed candidate or changing the incumbent.
     return BestCand;
   }
 
@@ -1420,6 +1478,14 @@ unsigned RAGreedy::calculateRegionSplitCostAroundReg(MCRegister PhysReg,
       SlotIndex First = Cand.Intf.first();
       SlotIndex Last = First.isValid() ? Cand.Intf.last() : SlotIndex();
       Previous.ThroughBlocks.push_back({Number, First, Last});
+    }
+    if (VerifyRegionSplitCache) {
+      Previous.Validation =
+          std::make_unique<CachedRegionSplit::ValidationResult>();
+      Previous.Validation->LiveBundles = Cand.LiveBundles;
+      Previous.Validation->ActiveBlocks = Cand.ActiveBlocks;
+      Previous.Validation->TotalCost =
+          Cost + calcGlobalSplitCost(Cand, BlockFrequency::max());
     }
     Cache->push_back(std::move(Previous));
   }

@@ -160,6 +160,11 @@ private:
   /// A completed region problem for the current parent interval. CFG and block
   /// frequencies are fixed for the lifetime of the containing search.
   struct CachedRegionSplit {
+    struct ValidationResult {
+      BitVector LiveBundles;
+      SmallVector<unsigned, 8> ActiveBlocks;
+      BlockFrequency TotalCost;
+    };
     struct ThroughBlock {
       unsigned Number;
       SlotIndex First;
@@ -168,6 +173,8 @@ private:
     BlockFrequency StaticCost;
     SmallVector<SpillPlacement::BlockConstraint, 8> UseConstraints;
     SmallVector<ThroughBlock, 8> ThroughBlocks;
+    // Only allocated when cache verification is requested.
+    std::unique_ptr<ValidationResult> Validation;
   };
   using RegionSplitCache = SmallVector<CachedRegionSplit, 4>;
 
