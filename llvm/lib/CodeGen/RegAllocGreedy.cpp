@@ -758,15 +758,14 @@ MCRegister RAGreedy::tryEvict(const LiveInterval &VirtReg,
 //                              Region Splitting
 //===----------------------------------------------------------------------===//
 
-/// addSplitConstraints - Fill out the SplitConstraints vector based on the
-/// interference pattern in Physreg and its aliases. Add the constraints to
-/// SpillPlacement and return the static cost of this split in Cost, assuming
-/// that all preferences in SplitConstraints are met.
-/// Return false if there are no bundles with positive bias, or if the static
-/// cost reaches MaxCost.
-bool RAGreedy::addSplitConstraints(InterferenceCache::Cursor Intf,
-                                   BlockFrequency &Cost,
-                                   BlockFrequency MaxCost) {
+/// buildSplitConstraints - Fill out the SplitConstraints vector based on the
+/// interference pattern in Physreg and its aliases. Return the static cost
+/// of this split in Cost, assuming all preferences in SplitConstraints are met.
+/// Return false if spilling is impossible or if the static cost reaches
+/// MaxCost.
+bool RAGreedy::buildSplitConstraints(InterferenceCache::Cursor Intf,
+                                     BlockFrequency &Cost,
+                                     BlockFrequency MaxCost) {
   ArrayRef<SplitAnalysis::BlockInfo> UseBlocks = SA->getUseBlocks();
 
   // Reset interference dependent info.
@@ -833,10 +832,7 @@ bool RAGreedy::addSplitConstraints(InterferenceCache::Cursor Intf,
   }
   Cost = StaticCost;
 
-  // Add constraints for use-blocks. Note that these are the only constraints
-  // that may add a positive bias, it is downhill from here.
-  SpillPlacer->addConstraints(SplitConstraints);
-  return SpillPlacer->scanActiveBundles();
+  return true;
 }
 
 /// addThroughConstraints - Add constraints and links to SpillPlacer from the
@@ -996,7 +992,13 @@ bool RAGreedy::calcCompactRegion(GlobalSplitCandidate &Cand) {
 
   // The static split cost will be zero since Cand.Intf reports no interference.
   BlockFrequency Cost;
-  if (!addSplitConstraints(Cand.Intf, Cost, BlockFrequency::max())) {
+  if (!buildSplitConstraints(Cand.Intf, Cost, BlockFrequency::max())) {
+    LLVM_DEBUG(dbgs() << ", none.\n");
+    return false;
+  }
+
+  SpillPlacer->addConstraints(SplitConstraints);
+  if (!SpillPlacer->scanActiveBundles()) {
     LLVM_DEBUG(dbgs() << ", none.\n");
     return false;
   }
@@ -1304,9 +1306,8 @@ unsigned RAGreedy::calculateRegionSplitCostAroundReg(MCRegister PhysReg,
   GlobalSplitCandidate &Cand = GlobalCand[NumCands];
   Cand.reset(IntfCache, PhysReg);
 
-  SpillPlacer->prepare(Cand.LiveBundles);
   BlockFrequency Cost;
-  if (!addSplitConstraints(Cand.Intf, Cost, BestCost)) {
+  if (!buildSplitConstraints(Cand.Intf, Cost, BestCost)) {
     LLVM_DEBUG(dbgs() << printReg(PhysReg, TRI)
                       << "\tno positive bundles or too expensive\n");
     return BestCand;
@@ -1334,23 +1335,62 @@ unsigned RAGreedy::calculateRegionSplitCostAroundReg(MCRegister PhysReg,
                        }))
         continue;
 
-      // Matching initial constraints and interference on the previously visited
-      // footprint reproduce the same region expansion. Unvisited through blocks
-      // cannot affect that expansion. Preserve the earlier representative: its
-      // cost has already been considered and BestCost can only decrease.
+      // Matching initial constraints and through-block placement constraints on
+      // the previously visited footprint reproduce the same region expansion.
+      // Unvisited through blocks cannot affect that expansion. Preserve the
+      // earlier representative: its cost has already been considered and
+      // BestCost can only decrease.
       bool Same = true;
       for (const auto &Block : Previous.ThroughBlocks) {
         Cand.Intf.moveToBlock(Block.Number);
         SlotIndex First = Cand.Intf.first();
         SlotIndex Last = First.isValid() ? Cand.Intf.last() : SlotIndex();
         if (First != Block.First || Last != Block.Last) {
-          Same = false;
-          break;
+          // Region growth only observes whether the block has interference
+          // and whether its entry and exit must spill. Different endpoints
+          // within the same categories describe the same placement problem.
+          if (!First.isValid() || !Block.First.isValid()) {
+            Same = false;
+            break;
+          }
+          if (Last != Block.Last) {
+            SlotIndex LastSplit = SA->getLastSplitPoint(Block.Number);
+            if ((Last >= LastSplit) != (Block.Last >= LastSplit)) {
+              Same = false;
+              break;
+            }
+          }
+          if (First == Block.First)
+            continue;
+          MachineBasicBlock *MBB = MF->getBlockNumbered(Block.Number);
+          auto InsertPt =
+              MBB->SkipPHIsLabelsAndDebug(MBB->begin(), SA->getParent().reg());
+          SlotIndex InsertIdx = InsertPt == MBB->end()
+                                    ? Indexes->getMBBEndIdx(MBB)
+                                    : LIS->getInstructionIndex(*InsertPt);
+          SlotIndex Start = Indexes->getMBBStartIdx(MBB);
+          auto MustSpill = [&](SlotIndex Index) {
+            return Index <= Start ||
+                   SlotIndex::isEarlierInstr(Index, InsertIdx);
+          };
+          if (MustSpill(First) != MustSpill(Block.First)) {
+            Same = false;
+            break;
+          }
         }
       }
       if (Same)
         return BestCand;
     }
+  }
+
+  // An equivalent completed problem can be skipped before initializing the
+  // spill-placement network and scanning its active bundles.
+  SpillPlacer->prepare(Cand.LiveBundles);
+  SpillPlacer->addConstraints(SplitConstraints);
+  if (!SpillPlacer->scanActiveBundles()) {
+    LLVM_DEBUG(dbgs() << ", no positive bundles.\n");
+    return BestCand;
   }
 
   if (!growRegion(Cand)) {
